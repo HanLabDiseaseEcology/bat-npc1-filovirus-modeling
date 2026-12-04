@@ -1,0 +1,506 @@
+---
+title: "Untitled"
+output: html_document
+date: "2026-09-24"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+packages <- c("tidyverse", "magrittr", "sf", "terra", "readxl", "foreach", "patchwork", "mapview", "cluster", "ggspatial")
+sapply(packages, library, character.only = T)
+sf_use_s2(F)
+setwd("~/Downloads/Filovirus/")
+```
+
+```{r}
+JORD <- read.csv("Jordan_Updated_Ebola.csv")[-1, ] %>%
+  mutate(cfr = Deaths/Cases) %>%
+  filter(Data.type != "Antibody",
+         Virus != "") %>%
+  st_as_sf(coords = c("Longitude", "Latitude"), crs = 4326)
+#mapview(JORD, zcol = "Virus")
+JORD %<>%
+  mutate(label = paste(Virus, Year, sep = " "),
+         lon = st_coordinates(.)[, 1],
+         lat = st_coordinates(.)[, 2])
+BBOX <- st_as_sfc(st_bbox(c(xmin = 28, ymin = -1, xmax = 32, ymax = 3), crs = 4326))
+BBOW <- st_as_sfc(st_bbox(c(xmin = -12.5, ymin = 5.5, xmax = -7.5, ymax = 10.5), crs = 4326))
+JORW <- JORD %>%
+  st_crop(BBOW)
+JORD %<>%
+  st_crop(BBOX)
+JORD <- JORD[c(-5, -10), ]
+```
+
+```{r}
+#read in the African Bat Database
+BATS <- read.csv("~/Downloads/26363308/African Bat Database_Sci Data_Final version 29 Nov 2024.csv") %>% 
+  janitor::clean_names() %>%
+  unite(GenSp, genus, species) %>% 
+  dplyr::select(GenSp, longitude, latitude) %>% 
+  rename(species = GenSp) %>% # rename GenSp to Species
+  drop_na()
+#read in the predicted suitability rasters
+PREDS <- rast("~/Desktop/Filovirus/AfricanBatPredictions.tif")
+SIM <- rast("~/Desktop/Filovirus/SimonBatRasters.tif")[[1]]
+PREDS[[which(names(PREDS) == "Hipposideros_ruber")]] <- SIM
+SIME <- read.csv("~/Desktop/Filovirus/SimonBatCrossValid.csv")[1:4, ]
+#read in model evaluation and threshold data
+THRS <- read.csv("~/Desktop/Filovirus/AfricanBatEvaluationThreshold.csv")
+for(i in c(1:12, 14)) {
+  THRS[, i] <- as.numeric(THRS[, i])
+}
+THRS[which(THRS$species == "Hipposideros_ruber"), ] <- SIME
+THRS %<>%
+  group_by(species) %>%
+  summarise_all(mean) %>%
+  data.frame()
+#read in model H results for predictions
+FRED <- read.csv("virus_modelh_27Aug2026_predictions.csv")
+# TRN <- read_xlsx("renpc1discussion/1_3_bats_obs_pred.xlsx", sheet = 2) %>%
+#   data.frame() %>%
+#   janitor::clean_names() #this was checking for whether 90th percentile of values in the training data would be better to use than human AUC values, but human values seem similar enough/more conservative in places
+#read in Lasso et al. 2025 dataset, subset to humans, and then clean the names
+HUMN <- read_xlsx("renpc1discussion/2_2_otherMammals_obs_pred.xlsx", sheet = 2) %>%
+  filter(Species == "Homo sapiens") %>%
+  data.frame() %>%
+  janitor::clean_names()
+#for the viruses considered, filter to species predicted at or above human AUC
+FRED <- rbind(FRED %>%
+        filter(virus == "SUDV",
+               pred_value >= 362.3824),
+      FRED %>%
+        filter(virus == "MARV",
+               pred_value >= 254.4311),
+      FRED %>%
+        filter(virus == "EBOV",
+               pred_value >= 277.1511),
+      FRED %>%
+        filter(virus == "BDBV",
+               pred_value >= 290.7326))
+#read in predicted dataset to get at which bats are in Africa
+DATA <- read.csv("npc1prediction_26August2026.csv")
+
+#grab unique species
+SPECS <- unique(FRED$species)
+SPEW <- unique(FRED[FRED$virus %in% c("EBOV", "MARV"), "species"])
+#filter to just these species
+DATA <- DATA[match(SPECS, DATA$binomial), ]
+#filter species list to just African bats
+SPECS <- DATA[DATA$bio_afrotropical == 1, "binomial"]
+SPEW <- SPEW[!is.na(match(SPEW, SPECS))]
+#N. vinsoni is included in macrotis
+#Triaenops persicus, Tadarida lobata, Myopterus daubentonii, Myonycteris relicta, Mops congicus, Mops russatus (C. russatus), and Epomophorus grandis have under 10 occurrences
+#No Mops tomensis in the database
+#Epomophorus minor not included in the database, could be included in E. minimus or E. labiatus
+#Mormopterus acetabulosus is not included in the database, seems to only be found on Mauritius
+#Mormopterus francoismoutoui is similar, it is only found on Réunion
+#Mormopterus jugularis is only found on Madagascar
+#Myonycteris brachycephala is only found on São Tomé
+#Myzopoda aurita is only found on Madagascar
+#Same with Otomops madagascariensis (obviously)
+#Obviously same for Rousettus madagascariensis
+#Rousettus obliviosus is only found on Comoros
+#replace taxonomy between ABD and our species list
+SPECS[c(8:12, 23, 25, 28:29, 49)] <- c("Mops ansorgei", "Mops bemmeleni", "Mops bivittatus", "Mops major", "Mops nigeriae", "Epomophorus dobsonii", "Myonycteris_angolensis", "Epomophorus intermedius", "Epomophorus pusillus", "Stenonycteris lanosus")
+SPEW[c(1:5, 16, 19, 22:23, 44)] <- c("Mops ansorgei", "Mops bemmeleni", "Mops bivittatus", "Mops major", "Mops nigeriae", "Epomophorus dobsonii", "Myonycteris_angolensis", "Epomophorus intermedius", "Epomophorus pusillus", "Stenonycteris lanosus")
+#ways of interrogating these data to find missing species
+#SPECS[is.na(match(SPECS, gsub("_", " ", names(PREDS))))]
+#sum(names(PREDS) == "Mops_tomensis")
+#sort(unique(BATS$species))[!is.na(str_extract(sort(unique(BATS$species)), "lanos"))]
+# BATS %>%
+#   filter(species %in% c(gsub(" ", "_", SPECS[is.na(match(SPECS, gsub("_", " ", names(PREDS))))]), "Mops_russatus")) %>%
+#   group_by(species) %>%
+#   summarise(n = n()) %>%
+#   data.frame()
+PREW <- PREDS[[na.omit(match(SPEW, gsub("_", " ", names(PREDS))))]]
+PREDS <- PREDS[[na.omit(match(SPECS, gsub("_", " ", names(PREDS))))]]
+THRS %<>%
+  filter(species %in% names(PREDS))
+REMV <- THRS %>%
+  filter(AUC < 0.7 | ORate.MPT > 0.3) %$%
+  species
+REMV <- REMV[c(-7, -9)]
+THRS %<>%
+  filter(!species %in% REMV)
+PREW <- PREW[[names(PREW) %in% THRS$species]]
+PREDS <- PREDS[[names(PREDS) %in% THRS$species]]
+PREW <- mask(PREW, st_as_sf(BBOW))
+PREM <- mask(PREDS, st_as_sf(BBOX))
+PREM <- PREM[[!is.infinite(sapply(1:nlyr(PREM), function(i) max(PREM[[i]][], na.rm = T)))]]
+PREW <- PREW[[!is.infinite(sapply(1:nlyr(PREW), function(i) max(PREW[[i]][], na.rm = T)))]]
+THRS %<>%
+  filter(species %in% unique(c(names(PREW), names(PREM))))
+```
+
+```{r}
+MIND <- apply(THRS[, c(3, 5, 7)], 1, which.min)
+HOLD <- sapply(1:length(MIND), function(i) THRS[i, c(9:11)[MIND[i]]])
+HOLD[c(6, 8, 11, 17:18, 20)] <- c(0.2708653, 0.1752832, 0.2009231, 0.2419579, 0.3157096, 0.1544911)
+balt <- do.call(c, lapply(1:nlyr(PREM), function(i) as.numeric(PREM[[i]] > HOLD[match(names(PREM), THRS$species)[i]])))
+balt <- crop(balt, st_as_sf(BBOX))
+calt <- do.call(c, lapply(1:nlyr(PREW), function(i) as.numeric(PREW[[i]] > HOLD[match(names(PREW), THRS$species)[i]])))
+calt <- crop(calt, st_as_sf(BBOW))
+```
+
+```{r}
+WTR <- st_read("~/Desktop/Filovirus/LargeWaterBodies.shp")
+CNTY <- rnaturalearth::ne_countries(continent = "Africa", returnclass = "sf", scale = "large")
+WTR <- st_crop(WTR, CNTY)
+WTR <- st_intersection(WTR, CNTY)
+WTR <- WTR[WTR$Shap_Ar > 0.15, ]
+INS <- ggplot() +
+  geom_sf(data = CNTY,
+          fill = "grey90",
+          color = "black",
+          linewidth = 0.1) +
+  geom_sf(data = BBOX,
+          fill = "transparent",
+          color = "darkorange",
+          linewidth = 3) +
+  coord_sf(expand = F) +
+  theme(panel.background = element_rect(fill = "white",
+                                        color = "black"),
+        panel.border = element_rect(fill = "transparent",
+                                    color = "black"),
+        axis.text = element_blank(),
+        margins = margin(0, 0, 0, 0, unit = "pt"),
+        axis.ticks = element_blank())
+INS2 <- ggplot() +
+  geom_sf(data = CNTY,
+          fill = "grey90",
+          color = "black",
+          linewidth = 0.1) +
+  geom_sf(data = BBOW,
+          fill = "transparent",
+          color = "darkorange",
+          linewidth = 3) +
+  coord_sf(expand = F) +
+  theme(panel.background = element_rect(fill = "white",
+                                        color = "black"),
+        panel.border = element_rect(fill = "transparent",
+                                    color = "black"),
+        axis.text = element_blank(),
+        margins = margin(0, 0, 0, 0, unit = "pt"),
+        axis.ticks = element_blank())
+PLT1 <- sum(balt, na.rm = T) %>%
+  as.data.frame(xy = T) %>%
+  filter(!is.na(sum)) %>%
+ggplot() +
+  geom_sf(data = CNTY,
+          fill = "bisque2",
+          color = "black",
+          linewidth = 0.1) +
+  geom_tile(aes(x = x,
+                y = y,
+                fill = sum)) +
+    scale_fill_gradient(low = "white",
+                      high = "maroon4",
+                      limits = c(0, 19),
+                      breaks = seq(0, 19, 4),
+                      name = "Species\nRichness",
+                      guide = guide_colorbar(barwidth = 1.5,
+                                             barheight = 10,
+                                             frame.colour = "black",
+                                              ticks = T,
+                                              ticks.colour = "black")) +
+  geom_sf(data = CNTY,
+          fill = "transparent",
+          color = "black",
+          linewidth = 0.2) +
+  geom_sf(data = WTR,
+          fill = "white",
+          color = "black") +
+  ggnewscale::new_scale_fill() +
+  geom_sf(data = JORD[JORD$Virus %in% c("BDBV", "EBOV", "MARV", "SUDV"), ],
+          fill = "black",
+          shape = 21,
+          size = 2, show.legend = F) +
+  ggrepel::geom_label_repel(data = st_crop(JORD, st_as_sf(BBOX)),
+                            aes(label = label, 
+                                x = lon,
+                                y = lat),
+                            size = 3,
+                            alpha = 0.6) +
+  coord_sf(xlim = c(28, 32),
+           ylim = c(3, -1),
+           expand = F) +
+  scale_x_continuous(breaks = seq(28.5, 31.5, 1)) +
+  scale_y_continuous(breaks = seq(-0.5, 2.5, 1)) +
+  annotation_scale(location = "br",
+                   width_hint = 0.25, 
+                   unit_category = "metric") +
+  annotation_north_arrow(location = "tl",
+                         style = north_arrow_fancy_orienteering()) +
+  labs(x = NULL,
+       y = NULL,
+       tag = "A") +
+    theme(panel.background = element_rect(fill = "white",
+                                        color = "black"),
+        panel.grid.major = element_line(color = "grey80"))
+```
+
+```{r}
+PLT1 <- PLT1 + inset_element(INS, top = 1, bottom =  0.7, left = 0.745, right = 1, align_to = "plot", ignore_tag = T)
+```
+
+```{r}
+PLT2 <- sum(calt, na.rm = T) %>%
+  as.data.frame(xy = T) %>%
+  filter(!is.na(sum)) %>%
+ggplot() +
+  geom_sf(data = CNTY,
+          fill = "bisque2",
+          color = "black",
+          linewidth = 0.1) +
+  geom_tile(aes(x = x,
+                y = y,
+                fill = sum)) +
+    scale_fill_gradient(low = "white",
+                      high = "maroon4",
+                      limits = c(0, 19),
+                      breaks = seq(0, 19, 4),
+                      name = "Species\nRichness",
+                      guide = guide_colorbar(barwidth = 1.5,
+                                             barheight = 10,
+                                             frame.colour = "black",
+                                              ticks = T,
+                                              ticks.colour = "black")) +
+  geom_sf(data = CNTY,
+          fill = "transparent",
+          color = "black",
+          linewidth = 0.2) +
+  geom_sf(data = WTR,
+          fill = "white",
+          color = "black") +
+  ggnewscale::new_scale_fill() +
+  geom_sf(data = JORW[JORW$Virus %in% c("EBOV", "MARV", "BOMV"), ],
+          fill = "black",
+          shape = 21,
+          size = 2, show.legend = F) +
+  ggrepel::geom_label_repel(data = st_crop(JORW, st_as_sf(BBOW)),
+                            aes(label = label, 
+                                x = lon,
+                                y = lat),
+                            size = 3, min.segment.length = 0,
+                            alpha = 0.6) +
+  coord_sf(xlim = c(-12.5, -7.5),
+           ylim = c(5.5, 10.5),
+           expand = F) +
+  scale_x_continuous(breaks = seq(-13, -7, 1)) +
+  scale_y_continuous(breaks = seq(6, 10, 1)) +
+  annotation_scale(location = "br",
+                   width_hint = 0.25, 
+                   unit_category = "metric") +
+  annotation_north_arrow(location = "bl",
+                         style = north_arrow_fancy_orienteering()) +
+  labs(x = NULL,
+       y = NULL,
+       tag = "C") +
+  theme(panel.background = element_rect(fill = "white",
+                                        color = "black"),
+        panel.grid.major = element_line(color = "grey80"))
+```
+
+```{r}
+PLT2 <- PLT2 + inset_element(INS2, top = 1, bottom =  0.7, left = 0.73, right = 1, align_to = "panel", ignore_tag = T)
+```
+
+```{r}
+DATA <- read.csv("npc1prediction_26August2026.csv")
+VARS <- colnames(DATA)[6:143]
+VARS <- VARS[!apply(DATA[, VARS], 2, function(i) round(sum(is.na(i))/1342, 3)) >= 0.25]
+VARS <- VARS[c(1:85, 104:11)]
+DIST <- daisy(DATA[, VARS])
+PCA <- prcomp(DIST)
+PCAV <- PCA$x %>%
+  data.frame() %>%
+  dplyr::select(1:4) %>%
+  mutate(species = DATA$binomial)
+INDX <- match(gsub("_", " ", THRS$species), DATA$gbif_match)
+INDX[4] <- 209
+INDX[9] <- 84
+INDX[11] <- 93
+PCAV$in_bbox <- 0
+PCAV$in_bbox[INDX] <- 1
+PCAV %>%
+  ggplot() +
+  geom_point(aes(x = PC1, 
+                 y = PC2,
+                 color = as.character(in_bbox)),
+             size = 4, show.legend = F) +
+  labs(x = "PC1 (49.9%)",
+       y = "PC2 (26.1%)") +
+  scale_color_manual(values = rev(c("black", "magenta3"))) +
+  gghighlight::gghighlight(in_bbox == 1, unhighlighted_params = list(size = 2)) +
+  theme(aspect.ratio = 0.8,
+        panel.background = element_rect(fill = "white",
+                                        color = "black"),
+        panel.border = element_rect(fill = "transparent",
+                                    color = "black"),
+        panel.grid.major = element_line(color = "grey80"))
+```
+
+```{r}
+CC3 <- lapply(list.files("~/Desktop/C3SYearlyGlobalLandCover/", full.names = T)[c(8:31, 1:7)], rast)
+CC3 <- lapply(CC3, function(i) crop(i, st_as_sf(BBOX)))
+FR92 <- CC3[[1]][[3]] %in% c(50, 60, 70, 80, 90)
+FR22 <- CC3[[31]][[3]] %in% c(50, 60, 70, 80, 90)
+DEFR <- st_as_sf(as.polygons((FR92 + FR22) == 1)) %>%
+  filter(lccs_class == 1)
+FORP <- st_as_sf(as.polygons(FR22)) %>%
+  filter(lccs_class == 1)
+CITY <- st_read("~/Downloads/Africapolis_GIS_2025/Africapolis_2020_urban_extents.gpkg")
+CITY <- st_crop(CITY, st_as_sf(BBOX) %>%
+  st_transform(crs(CITY))) %>%
+  st_transform(crs(FORP))
+```
+
+```{r}
+PLT3 <- ggplot() +
+  geom_sf(data = CNTY,
+          fill = "bisque2",
+          color = "black",
+          linewidth = 0.1) +
+  geom_sf(data = FORP,
+          fill = "darkgreen",
+          color = "transparent",
+          alpha = 0.5) +
+  geom_sf(data = DEFR,
+          fill = "darkgoldenrod",
+          color = "darkgoldenrod") +
+    geom_sf(data = CITY,
+          fill = "mediumorchid2",
+          color = "mediumorchid2") +
+  geom_sf(data = CNTY,
+          fill = "transparent",
+          color = "black",
+          linewidth = 0.2) +
+  geom_sf(data = WTR,
+          fill = "white",
+          color = "black") +
+  ggnewscale::new_scale_fill() +
+  geom_sf(data = JORD[JORD$Virus %in% c("BDBV", "EBOV", "MARV", "SUDV"), ],
+          fill = "black",
+          shape = 21,
+          size = 2) +
+  ggrepel::geom_label_repel(data = st_crop(JORD, st_as_sf(BBOX)),
+                            aes(label = label, 
+                                x = lon,
+                                y = lat),
+                            size = 3,
+                            alpha = 0.6) +
+  coord_sf(xlim = c(28, 32),
+           ylim = c(3, -1),
+           expand = F) +
+    scale_x_continuous(breaks = seq(28.5, 31.5, 1)) +
+  scale_y_continuous(breaks = seq(-0.5, 2.5, 1)) +
+  labs(x = NULL,
+       y = NULL,
+       tag = "B") +
+    geom_point(data = data.frame(cat = factor(c("Forest", "Deforested", "Population Center"))),
+    aes(fill = cat),
+    alpha = 0, x = NA, y = NA) +
+  scale_fill_manual(
+    name = "LULC",
+    values = c("Forest" = "darkgreen", "Deforested" = "darkgoldenrod", "Population Center" = "mediumorchid2"), drop = F) +
+  annotation_scale(location = "br",
+                   width_hint = 0.25, 
+                   unit_category = "metric") +
+  annotation_north_arrow(location = "tl",
+                         style = north_arrow_fancy_orienteering()) +
+  guides(fill = guide_legend(override.aes = list(alpha = 1,
+                                                 shape = 22, size = 9))) +
+    theme(panel.background = element_rect(fill = "white",
+                                        color = "black"),
+        panel.grid.major = element_line(color = "grey80"),
+        legend.key = element_rect(fill = "transparent",
+                                  color = "transparent"))
+```
+
+```{r}
+CC3 <- lapply(list.files("~/Desktop/C3SYearlyGlobalLandCover/", full.names = T)[c(8:31, 1:7)], rast)
+CC3 <- lapply(CC3, function(i) crop(i, st_as_sf(BBOW)))
+FR92 <- CC3[[1]][[3]] %in% c(50, 60, 70, 80, 90)
+FR22 <- CC3[[31]][[3]] %in% c(50, 60, 70, 80, 90)
+DEFR <- st_as_sf(as.polygons((FR92 + FR22) == 1)) %>%
+  filter(lccs_class == 1)
+FORP <- st_as_sf(as.polygons(FR22)) %>%
+  filter(lccs_class == 1)
+CITY <- st_read("~/Downloads/Africapolis_GIS_2025/Africapolis_2020_urban_extents.gpkg")
+CITY <- st_crop(CITY, st_as_sf(BBOW) %>%
+  st_transform(crs(CITY))) %>%
+  st_transform(crs(FORP))
+```
+
+```{r}
+PLT4 <- ggplot() +
+  geom_sf(data = CNTY,
+          fill = "bisque2",
+          color = "black",
+          linewidth = 0.1) +
+  geom_sf(data = FORP,
+          fill = "darkgreen",
+          color = "transparent",
+          alpha = 0.5) +
+  geom_sf(data = DEFR,
+          fill = "darkgoldenrod",
+          color = "darkgoldenrod") +
+    geom_sf(data = CITY,
+          fill = "mediumorchid2",
+          color = "mediumorchid2") +
+  geom_sf(data = CNTY,
+          fill = "transparent",
+          color = "black",
+          linewidth = 0.2) +
+  geom_sf(data = WTR,
+          fill = "white",
+          color = "black") +
+  ggnewscale::new_scale_fill() +
+  geom_sf(data = JORW[JORW$Virus %in% c("BOMV", "EBOV", "MARV"), ],
+          fill = "black",
+          shape = 21,
+          size = 2) +
+  ggrepel::geom_label_repel(data = st_crop(JORW, st_as_sf(BBOW)),
+                            aes(label = label, 
+                                x = lon,
+                                y = lat),
+                            size = 3,
+                            alpha = 0.6) +
+  coord_sf(xlim = c(-12.5, -7.5),
+           ylim = c(5.5, 10.5),
+           expand = F) +
+    scale_x_continuous(breaks = seq(-12, -7, 1)) +
+  scale_y_continuous(breaks = seq(6, 10, 1)) +
+  labs(x = NULL,
+       y = NULL,
+       tag = "D") +
+  geom_point(data = data.frame(cat = factor(c("Forest", "Deforested", "Population Center"))),
+    aes(fill = cat),
+    alpha = 0, x = NA, y = NA) +
+  scale_fill_manual(
+    name = "LULC",
+    values = c("Forest" = "darkgreen", "Deforested" = "darkgoldenrod", "Population Center" = "mediumorchid2"), drop = F) +
+  annotation_scale(location = "br",
+                   width_hint = 0.25, 
+                   unit_category = "metric") +
+  annotation_north_arrow(location = "bl",
+                         style = north_arrow_fancy_orienteering()) +
+  guides(fill = guide_legend(override.aes = list(alpha = 1,
+                                                 shape = 22, size = 9))) +
+    theme(panel.background = element_rect(fill = "white",
+                                        color = "black"),
+        panel.grid.major = element_line(color = "grey80"),
+        legend.key = element_rect(fill = "transparent",
+                                  color = "transparent"))
+```
+
+```{r}
+wrap_plots(list(PLT1, PLT3, PLT2, PLT4)) + plot_layout(ncol = 2, guides = "collect") 
+PLT1 + PLT2 + plot_layout(guides = "collect")
+ggsave("FiloMap19OCt2026.png", units = "in", width = 9, height = 7)
+```
+
