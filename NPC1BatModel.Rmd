@@ -1,0 +1,454 @@
+---
+title: "Prediction of Filovirus Hosts in Bats"
+author: "Adrian A. Castellanos, Simon J. Anthony, Kartik Chandran, Gorka Lasso, Heather L. Wells, Barbara A. Han"
+date: "Last edited: `r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+packages <- c("tidyverse", "magrittr", "sf", "terra", "xgboost", "caret", "readxl", "foreach", "SHAPforxgboost", "caret", "tidymodels", "ape", "phylotools", "patchwork", "Boruta", "parallel", "doParallel", "mclust")
+sapply(packages, library, character.only = T)
+setwd("~/Downloads/Filovirus/")
+```
+
+Read in the training dataset. This particular dataset contains rows for each of the binding strength values observed experimentally or derived via random forest from Lasso et al. 2025. Note that the `exp_dataset` column allows for the separation of these values.
+```{r}
+DATA <- read.csv("npc1training_04Aug2026.csv")
+```
+
+We will first check for skewness using the moments package and take any heavily skewed variables and log transform them. For anything with a negative or 0 value, we will modify the values so that we don't get NAs. Importantly, we will also create a vector of variable names.
+```{r}
+SKEW <- sapply(c(10:34, 36:39, 53, 62:64, 68, 104:107, 109, 114:140), function(x) moments::skewness(na.omit(DATA[, x]))) #use moments package to determine skewness
+SKEW
+CLSK <- colnames(DATA)[c(10:34, 36:39, 53, 62:64, 68, 104:107, 109, 114:140)][which(abs(SKEW) > 1.5)] #add heavily skewed variables to a list
+for(i in CLSK) {
+  if(min(DATA[, i], na.rm = T) < 0) {
+  DATA[, i] <- DATA[, i] + abs(min(DATA[, i], na.rm = T))
+}
+  if(min(DATA[, i], na.rm = T) == 0) {
+  DATA[, i] <- DATA[, i] + 0.1
+}
+  DATA[, i] <- log(DATA[, i])
+}
+colnames(DATA)[colnames(DATA) %in% CLSK] <- paste("log", colnames(DATA)[colnames(DATA) %in% CLSK], sep = "_")
+
+VARS <- colnames(DATA)[c(10:148)]
+DATA <- as.data.frame(DATA)
+```
+
+Here, we use the caret package to check for near zero variation in a variable and remove those variables that show little variation (this is typically variables that are not informative as we don't have bats in the deep ocean so the IUCN habitat data for that will show as only 0s).
+We also remove all variables that have greater than half of their values missing.
+```{r}
+NZV <- colnames(DATA)[c(10:148)][caret::nearZeroVar(DATA[, c(10:148)])] #just checking for variables with near zero variation
+VARS <- VARS[!VARS %in% NZV]
+VARS <- c(VARS[-which(apply(DATA[, VARS], 2, function(i) sum(is.na(i))) > 688)])
+```
+
+Now we check for highly correlated variables using Pearson correlation coefficient. For those variables with a value above 0.7, we chose based on correlation structure with other variables and degree of interpretability of the variable chosen (change in body mass is typically easier to visualize for a reader than mass specific production).
+```{r}
+COR <- cor(DATA[, VARS], method = "pearson", use = "pairwise.complete.obs")
+CORR <- lapply(1:nrow(COR), function(i) names(which(COR[-i, i] > 0.7)))
+VARS <- VARS[c(1:2, 5:7, 9, 11:15, 17:19, 21:22, 25:26, 29:30, 32:34, 37:42, 44:51, 54:60, 63, 66:68, 70:87, 89:91)]
+```
+
+Here, we focus on breaking the data into the various validation datasets. We first create vectors of species, family, and virus names for later. We then create a unique row ID and set the `exp_dataset` values for MARV, DEHV, RAVV to 0 for those species included in the experimental dataset. These viruses were made up entirely of predicted values. 
+We then grab a series of bat species to make up those included in the first validation dataset, focusing on host predictions. We set aside LLOV and MLAV for the second validation dataset, focusing on virus predictions. Those that are in common between both are part of the third dataset, focusing on novel viruses and hosts. The list of species come from a hierarchical clustering model that is commented out.
+```{r}
+DATA <- DATA[-1337, ]#This is Miniopterus schreibersii for DEHV which we are removing because no value was logged for this bat-virus pairing
+SPECS <- c(DATA$species)
+FAMS <- c(DATA$family)
+VIRS <- c(DATA$virus)
+set.seed(1876)
+DATA %<>%
+  mutate(bat_id = 1:nrow(.),
+         exp_dataset = case_when(exp_dataset == 1 & virus == "MARV" ~ 0,
+                                 exp_dataset == 1 & virus == "DEHV" ~ 0,
+                                 exp_dataset == 1 & virus == "RAVV" ~ 0,
+                                 T ~ exp_dataset))
+# CLUST <- Mclust(DATA[, 2:11])
+# DATA %<>%
+#   mutate(clust = CLUST$classification)
+# VALD <- c(sample(DATA[DATA$exp_dataset == 1 & DATA$clust == 1, "species"], 10),
+#           sample(DATA[DATA$exp_dataset == 1 & DATA$clust == 2, "species"], 3),
+#           sample(DATA[DATA$exp_dataset == 0 & DATA$clust == 2, "species"], 2),
+#           sample(DATA[DATA$exp_dataset == 1 & DATA$clust == 3, "species"], 5),
+#           sample(DATA[DATA$exp_dataset == 1 & DATA$clust == 4, "species"], 3),
+#           sample(DATA[DATA$exp_dataset == 1 & DATA$clust == 5, "species"], 1),
+#           sample(DATA[DATA$exp_dataset == 0 & DATA$clust == 5, "species"], 3),
+#           sample(DATA[DATA$exp_dataset == 0 & DATA$clust == 6, "species"], 2),
+#           sample(DATA[DATA$exp_dataset == 0 & DATA$clust == 7, "species"], 3),
+#           sample(DATA[DATA$exp_dataset == 0 & DATA$clust == 8, "species"], 1))
+VALD <- DATA[DATA$species %in% c("Phyllostomus hastatus", "Mormoops megalophylla", "Miniopterus nimbae", "Dermanura glauca", "Desmodus rotundus", "Triaenops afer", "Eidolon helvum", "Natalus stramineus", "Cynopterus sphinx", "Hipposideros jonesi", "Artibeus jamaicensis", "Brachyphylla cavernarum", "Stenoderma rufum", "Noctilio leporinus", "Sturnira hondurensis", "Coleura afra", "Epomophorus labiatus", "Molossus rufus", "Nyctinomops macrotis", "Hipposideros armiger", "Rhinolophus shortridgei", "Neoromicia rendalli", "Hipposideros ruber", "Rhinolophus sinicus", "Rhinolophus ferrumequinum", "Pteropus vampyrus", "Rhinolophus shameli", "Kerivoula cuprosa", "Kerivoula smithii", "Macroglossus sobrinus", "Rousettus aegyptiacus", "Myotis myotis", "Hipposideros bicolor"), "bat_id"]
+VALV <- DATA[DATA$virus %in% c("LLOV", "MLAV"), "bat_id"]
+DATA %<>%
+  mutate(valid_spec = as.numeric(bat_id %in% VALD),
+         valid_virus = as.numeric(bat_id %in% VALV),
+         valid_both = as.numeric(bat_id %in% VALV & bat_id %in% VALD))
+BTID <- DATA$bat_id
+```
+
+For the tidyverse implementation, I also made a vector of the categorical variables (all binary) and made them factors. 
+I also put together the various datasets: 1) training dataset, 2) species validation, 3) virus validation, 4) both validation
+```{r}
+CATV <- VARS[c(12, 19, 21:22, 24:37, 40:44, 67:69)]
+alt <- apply(as.matrix(DATA[, c("virus_auc", "valid_spec", "valid_virus", "valid_both", VARS)]), 2, as.numeric)
+DATA <- cbind.data.frame(alt, bat_id = BTID, species = SPECS, family = FAMS, virus = VIRS)
+for(i in CATV) {
+  DATA[, i] <- as.factor(DATA[, i])
+}
+set.seed(1876)
+TRN <- DATA[DATA$valid_spec == 0 & DATA$valid_virus == 0, ] %>%
+  select(-valid_spec, -valid_virus, -valid_both)
+VALD <- DATA[DATA$valid_spec == 1, ] %>%
+    select(-valid_spec, -valid_virus, -valid_both)
+VALV <- DATA[DATA$valid_virus == 1, ] %>%
+    select(-valid_spec, -valid_virus, -valid_both)
+VALB <- DATA[DATA$valid_both == 1, ] %>%
+    select(-valid_spec, -valid_virus, -valid_both)
+```
+
+Although not implemented in the final version, here we provide a chunk allowing for Boruta-SHAP feature selection.
+```{r, eval = F}
+getImpXgboostShap <- function(x, y, ...) {
+  matr <- as.matrix(x)
+  mod <- xgboost(x = matr,
+                 y = y,
+                 nrounds = 100,
+                 learning_rate = 0.1,
+                 objective = "reg:squarederror",
+                 nthread = 1)
+  shap <- predict(mod,
+                      newdata = matr,
+                      missing = NA,
+                      type = "contrib")
+  feat <- shap[, 1:ncol(matr), drop = F]
+  imp <- colMeans(abs(feat))
+  names(imp) <- colnames(matr)
+  return(imp)
+}
+
+XTRN <- TRN %>%
+  select(-bat_id, -family, -virus, -species)
+YTRN <- TRN$virus_auc
+boruta_rec <- recipe(virus_auc ~ ., data = XTRN) %>%
+  step_unknown(all_nominal_predictors()) %>%
+  step_dummy(all_nominal_predictors(),
+             one_hot = T) %>%
+  step_zv(all_predictors())
+XTRN_encoded <- bake(prep(boruta_rec),
+                     new_data = NULL) %>% 
+  select(-virus_auc) %>% 
+  as.data.frame()
+set.seed(1876)
+BORT <- Boruta(x = XTRN_encoded,
+               y = YTRN,
+               getImp = getImpXgboostShap,
+               maxRuns = 100,
+               doTrace = 1)
+selected_features <- getSelectedAttributes(BORT, withTentative = T)
+model_formula <- as.formula(paste("virus_auc ~", paste(c(selected_features, "bat_id", "family", "virus", "species"), collapse = " + ")))
+```
+
+Ignoring the above chunk, we create the recipe for use with tidymodels and parsnip. We take the training data from `TRN`, use `virus_auc` as our label, make sure that `bat_id`, `family`, `virus`, and `species` are all ID categories and not used in training or evaluation, allow for unknown predictors or unknown categories in variables, make sure factors are one-hot encoded, and remove zero variation predictors.
+We set the specifications for our boosted regression tree and add both this model and the recipe to a workflow object.
+```{r}
+RECP <- recipe(virus_auc ~ ., data = TRN) %>%
+  update_role(bat_id, family, virus, species, new_role = "id") %>%
+  step_unknown(all_nominal_predictors()) %>%
+  step_novel(all_nominal_predictors()) %>% #Handles unseen categories
+  step_dummy(all_nominal_predictors(), one_hot = TRUE) %>%
+  step_zv(all_predictors())
+xgb_spec <- boost_tree(trees = tune(),
+                       tree_depth = tune(),
+                       min_n = tune(),
+                       loss_reduction = tune(),
+                       sample_size = tune(),
+                       mtry = tune(),
+                       learn_rate = tune()) %>%
+  set_engine("xgboost", counts = FALSE, nthread = 1) %>% 
+  set_mode("regression")
+WRKF <- workflow() %>%
+  add_recipe(RECP) %>%
+  add_model(xgb_spec)
+```
+
+Using the above workflow, we will define the boundaries of our parameter search using a Latin hypercube grid approach. We use `group_vfold_cv` to create folds and repeats that are grouped by species to prevent data leakage. We collect all of the parameter combinations and their evaluation metrics and save them as a CSV for later use. 
+The best parameter combination by R^2 is chosen to finalize the workflow and fit.
+```{r}
+xgb_grid <- grid_space_filling(type = "latin_hypercube",
+                               trees(c(1000, 10000)),
+                                 tree_depth(),
+                                 min_n(),
+                                 loss_reduction(),
+                                 sample_size = sample_prop(),
+                                 mtry = finalize(mtry_prop(), TRN),
+                                 learn_rate(range = c(0.001, 0.3), trans = NULL),
+                                 size = 500)
+set.seed(1876)
+FLDS <- group_vfold_cv(TRN, group = species, v = 5, repeats = 10)
+num_cores <- min(parallel::detectCores() - 1, 4) 
+cl <- parallel::makeCluster(num_cores)
+doParallel::registerDoParallel(cl)
+xgb_res <- tune_grid(WRKF,
+                     resamples = FLDS,
+                     grid = xgb_grid,
+                     control = control_grid(save_pred = F),
+                     metrics = metric_set(rmse, rsq, mae, huber_loss))
+PARS <- xgb_res %>%
+  collect_metrics() %>%
+  group_by(mtry, trees, min_n, tree_depth, learn_rate, loss_reduction, sample_size, .metric) %>%
+  summarise(mean_val = mean(mean, na.rm = T),
+            n = n()) %>%
+  ungroup() %>%
+  pivot_wider(names_from = .metric,
+              values_from = mean_val) %>%
+  filter(!is.na(rmse),
+         !is.na(rsq),
+         !is.na(mae),
+         !is.na(huber_loss)) %>%
+  arrange(desc(rsq), rmse)
+PARS
+write.csv(xgb_res %>% collect_metrics(), "virus_modeli_13Oct2026.csv", row.names = F)
+best_params <- select_best(xgb_res, metric = "rsq")
+final_wf <- finalize_workflow(WRKF, best_params)
+final_fit <- fit(final_wf, data = TRN)
+```
+
+As a comparison for the model evaluation later, we collect permutation importance values using the vip package and save these as a CSV.
+```{r}
+pfun <- function(object, newdata) predict(object, new_data = newdata)$.pred
+set.seed(1876)
+perm_imp <- vip::vi(
+  final_fit, method = "permute", train = VALD, 
+  target = "virus_auc", metric = "rmse", pred_wrapper = pfun, nsim = 10
+)
+write.csv(perm_imp, "virus_modeli_13Oct2026_perm_imp.csv", row.names = F)
+stopCluster(cl)
+gc() 
+```
+
+Here we perform model evaluation using a bootstrap approach. Again, we use the `group_mc_cv` function to group by species and prevent data leakage. We collect information on RMSE, R^2, MAE, and Huber loss.
+We use the fit model and recipe from the workflow to calculate a variety of metrics for the training data, OOB data, and the three validation datasets. We also grab raw predictions for these various datasets. The rest of the bootstrap loop is calculating variable importance with mean SHAP values, creating a dataset for partial dependence plots using non averaged SHAP values, and then checking in on 2-way SHAP interaction values. The latter portion is not used in this manuscript as no substantial interactions are found, but it is retained here.
+```{r}
+set.seed(1876)
+#BOOT <- group_bootstraps(TRN, group = species, times = 100)
+BOOT <- group_mc_cv(TRN, group = species, prop = 0.7, times = 100)
+eval_metrics <- metric_set(rmse, rsq, mae, huber_loss)
+cl <- parallel::makeCluster(num_cores)
+doParallel::registerDoParallel(cl)
+
+RESU <- foreach(i = 1:100,
+                .packages = c("tidymodels", "Matrix", "xgboost", "dplyr", "tibble"),
+                .export = c("final_wf", "BOOT", "eval_metrics", "VALD", "VALV", "VALB")) %dopar% {
+  split_obj <- BOOT$splits[[i]]
+  boot_trn  <- analysis(split_obj)
+  boot_oob  <- assessment(split_obj)
+  fitted_wf <- fit(final_wf, data = boot_trn)
+  xgb_engine <- extract_fit_engine(fitted_wf)
+  prepped_rec <- extract_recipe(fitted_wf)
+  calc_metrics <- function(data_to_pred, dataset_name) {
+    predict(fitted_wf, new_data = data_to_pred) %>%
+      bind_cols(data_to_pred %>% select(virus_auc)) %>%
+      eval_metrics(truth = virus_auc, estimate = .pred) %>%
+      mutate(type = dataset_name, iteration = i)
+  }
+  all_metrics <- bind_rows(
+    calc_metrics(boot_trn, "train"),
+    calc_metrics(boot_oob, "test"),
+    calc_metrics(VALD, "validation_new_species"),
+    calc_metrics(VALV, "validation_new_virus"),
+    calc_metrics(VALB, "validation_new_species_and_virus")
+  )
+  pred_calc <- function(data_to_pred) {
+    predict(fitted_wf, new_data = data_to_pred) %>%
+      bind_cols(data_to_pred %>% select(bat_id, species, family, virus, virus_auc)) %>%
+      mutate(iteration = i)
+  }
+  oob_raw_preds <- pred_calc(boot_oob)
+  vald_raw_preds <- pred_calc(VALD)
+  valv_raw_preds <- pred_calc(VALV)
+  valb_raw_preds <- pred_calc(VALB)
+  
+  X_mat <- bake(prepped_rec, has_role("predictor"), new_data = boot_oob, composition = "matrix")
+  ID_mat <- bake(prepped_rec, has_role("id"), new_data = boot_oob)
+  N <- nrow(X_mat)
+  P <- ncol(X_mat)
+  feat_names <- colnames(X_mat)
+  
+  shap_2d_feats <- predict(xgb_engine, newdata = X_mat, missing = NA, predcontrib = T)[, 1:P, drop = F]
+  mean_shap <- cbind.data.frame(
+    variable = colnames(X_mat),
+    mean_shap_score = colMeans(abs(shap_2d_feats)),
+    iteration = i
+  )
+  
+  shap_long <- cbind.data.frame(
+    bat_id    = rep(ID_mat$bat_id, times = P),
+    species = rep(ID_mat$species, times = P),
+    family  = rep(ID_mat$family, times = P),
+    virus  = rep(ID_mat$virus, times = P),
+    iteration = i,
+    variable  = rep(feat_names, each = N),
+    value     = as.vector(shap_2d_feats),
+    rfvalue   = as.vector(as.matrix(X_mat))
+  )
+  
+  top_k <- min(17, P)
+  top_k_idx <- order(colMeans(abs(shap_2d_feats)), decreasing = T)[1:top_k]
+  X_mat_sliced <- X_mat[, top_k_idx, drop = F]
+  feat_names_sliced <- colnames(X_mat_sliced)
+  P_sub <- ncol(X_mat_sliced)
+  shap_int_raw <- predict(xgb_engine, newdata = X_mat, missing = NA, predinteraction = T)
+  shap_int_sliced <- shap_int_raw[, top_k_idx, top_k_idx, drop = F]
+  valid_pairs <- which(upper.tri(matrix(nrow = P_sub, ncol = P_sub), diag = T), arr.ind = T)
+  f1_idx <- valid_pairs[, 1]
+  f2_idx <- valid_pairs[, 2]
+  n_combos <- length(f1_idx)
+  row_indices <- rep(1:N, times = n_combos)
+  f1_rep <- rep(f1_idx, each = N)
+  f2_rep <- rep(f2_idx, each = N)
+  extract_idx <- cbind(row_indices, f1_rep, f2_rep)
+  raw_int_values <- shap_int_sliced[extract_idx]
+  multiplier <- ifelse(f1_rep == f2_rep, 1, 2)
+  total_shap_values <- raw_int_values * multiplier
+  shap_interaction_long <- cbind.data.frame(bat_id = ID_mat$bat_id[row_indices],
+                                            species = ID_mat$species[row_indices],
+                                         family  = ID_mat$family[row_indices],
+                                         virus  = ID_mat$virus[row_indices],
+                                         iteration = i,
+                                         feature_1 = feat_names_sliced[f1_rep],
+                                         feature_2 = feat_names_sliced[f2_rep],
+                                         effect_type = ifelse(f1_rep == f2_rep, "Main", "Interaction"),
+                                         shap_value = total_shap_values,
+                                         f1_value = X_mat_sliced[cbind(row_indices, f1_rep)],
+                                         f2_value = X_mat_sliced[cbind(row_indices, f2_rep)])
+  gc()
+  list(metrics = all_metrics,
+    mean_shap = mean_shap,
+    shap_long = shap_long,
+    shap_interaction = shap_interaction_long,
+    oob_preds = oob_raw_preds,
+    valid_species_preds = vald_raw_preds,
+    valid_virus_preds = valv_raw_preds,
+    valid_both_preds = valb_raw_preds)
+  }
+
+parallel::stopCluster(cl)
+registerDoSEQ() # Reset parallel backend
+gc()
+```
+
+Here is the chunk that extracts all of the information we want from the bootstrap iterations. We grab and save: 1) evaluation metric values, 2) variable importance by mean SHAP values, 3) SHAP values, 4) SHAP interaction values, 5) predictions for OOB and validation data to evaluate with later.
+```{r}
+METR <- bind_rows(lapply(RESU, `[[`, "metrics"))
+write.csv(METR, "virus_modeld_09Oct2026_values.csv", row.names = F)
+SIMP <- bind_rows(lapply(RESU, `[[`, "mean_shap"))
+write.csv(SIMP, "virus_modeld_09Oct2026_simp.csv", row.names = F)
+SHAP <- bind_rows(lapply(RESU, `[[`, "shap_long"))
+write.csv(SHAP, "virus_modeld_09Oct2026_shap.csv", row.names = F)
+SINT <- bind_rows(lapply(RESU, `[[`, "shap_interaction"))
+write.csv(SINT, "virus_modeld_09Oct2026_shapint.csv", row.names = F)
+
+FINAL_OOB_PREDS   <- bind_rows(lapply(RESU, `[[`, "oob_preds"))
+FINAL_VALID_SPECS <- bind_rows(lapply(RESU, `[[`, "valid_species_preds"))
+FINAL_VALID_VIRUS <- bind_rows(lapply(RESU, `[[`, "valid_virus_preds"))
+FINAL_VALID_BOTH <- bind_rows(lapply(RESU, `[[`, "valid_both_preds"))
+
+METR %>%
+  group_by(type, .metric) %>%
+  summarise(
+    mean_estimate = mean(.estimate, na.rm = T),
+    sd_estimate = sd(.estimate, na.rm = T),
+    .groups = "drop"
+  ) %>%
+  arrange(.metric, type)
+SIMP %>%
+  group_by(variable) %>%
+  summarise(mean_val = round(mean(mean_shap_score), 4),
+            sd_val = round(sd(mean_shap_score), 4)) %>%
+  arrange(desc(mean_val)) %>%
+  data.frame
+
+AGG_OOB <- FINAL_OOB_PREDS %>%
+  group_by(virus, species, family, virus_auc) %>%
+  summarise(mean_pred = mean(.pred, na.rm = T), .groups = "drop") %>%
+  mutate(
+    delta = mean_pred - virus_auc,
+    abs_delta = abs(mean_pred - virus_auc),
+    dataset = "1_OOB_Train"
+  )
+
+AGG_VAL1 <- FINAL_VALID_SPECS %>%
+  group_by(species, virus, family, virus_auc) %>%
+  summarise(mean_pred = mean(.pred, na.rm = T), .groups = "drop") %>%
+  mutate(
+    delta = mean_pred - virus_auc,
+    abs_delta = abs(mean_pred - virus_auc),
+    dataset = "Valid_Species"
+  )
+AGG_VAL2 <- FINAL_VALID_VIRUS %>%
+  group_by(species, virus, family, virus_auc) %>%
+  summarise(mean_pred = mean(.pred, na.rm = T), .groups = "drop") %>%
+  mutate(
+    delta = mean_pred - virus_auc,
+    abs_delta = abs(mean_pred - virus_auc),
+    dataset = "Valid_Virus"
+  )
+AGG_VAL3 <- FINAL_VALID_BOTH %>%
+  group_by(species, virus, family, virus_auc) %>%
+  summarise(mean_pred = mean(.pred, na.rm = T), .groups = "drop") %>%
+  mutate(
+    delta = mean_pred - virus_auc,
+    abs_delta = abs(mean_pred - virus_auc),
+    dataset = "Valid_Both"
+  )
+
+COMBINED_PREDS <- bind_rows(AGG_OOB, AGG_VAL1, AGG_VAL2, AGG_VAL3)
+write.csv(COMBINED_PREDS, "virus_modeld_09Oct2026_preds.csv", row.names = F)
+```
+
+Using our prediction trait dataset, we train a model using the full training dataset and the best parameters and make predictions across all bats with usable trait information.
+```{r}
+PRED <- read.csv("~/Downloads/Filovirus/npc1prediction_26August2026.csv") 
+for(i in CLSK) {
+  if(min(PRED[, i], na.rm = T) < 0) {
+  PRED[, i] <- PRED[, i] + abs(min(PRED[, i], na.rm = T))
+}
+  if(min(PRED[, i], na.rm = T) == 0) {
+  PRED[, i] <- PRED[, i] + 0.1
+}
+  PRED[, i] <- log(PRED[, i])
+}
+colnames(PRED)[colnames(PRED) %in% CLSK] <- paste("log", colnames(PRED)[colnames(PRED) %in% CLSK], sep = "_")
+FILO <- read.csv("FilovirusFamilyPCoA.csv")
+PRED <- do.call(rbind, lapply(1:11, function(i) {
+  PRED %>%
+    mutate(filo_pco2 = FILO[i, "filo_pco2"])
+}))
+MOD <- xgboost(x = data.matrix(DATA[, VARS]),
+                 y = DATA[, "virus_auc"],
+                 objective = "reg:squarederror",
+                 learning_rate = best_params$learn_rate,
+                 max_depth = best_params$tree_depth,
+                 subsample = best_params$sample_size,
+                 colsample_bytree = best_params$mtry,
+                 min_child_weight = best_params$min_n,
+                 min_split_loss = best_params$loss_reduction,
+                 nrounds = best_params$trees)
+PVAL <- cbind.data.frame(species = PRED$binomial,
+                 family = PRED$family,
+                 virus = rep(FILO$virus[1:11], each = 1342),
+                 pred_value = predict(MOD, PRED[, VARS]))
+alt <- predict(MOD, PRED[, VARS], type = "contrib")
+ALSH <- cbind.data.frame(species = PRED$binomial,
+                         family = PRED$family,
+                         virus = rep(FILO$virus[1:11], each = 1342),
+                         alt)
+write.csv(ALSH, "virus_modelh_27Aug2026shapall.csv", row.names = F)
+write.csv(PVAL, "virus_modelh_27Aug2026_predictions.csv", row.names = F)
+```
+```
