@@ -3,28 +3,6 @@ library(mgcv)
 PRED <- read.csv("npc1prediction_26August2026.csv") %>%
   filter(!is.na(pco_1))
 alt <- read.csv("virus_modelh_07Oct2026_shap.csv")
-alt <- rbind(read.csv("ebov_mammphylo_11July2024_shap.csv") %>%
-               mutate(virus = "ebov"),
-             read.csv("bdbv_mammphylo_16Aug2024_shap.csv") %>%
-               mutate(virus = "bdbv"),
-             read.csv("bomv_mammphylo_16July2024_shap.csv") %>%
-               mutate(virus = "bomv"),
-             read.csv("tafv_mammphylo_19Aug2024_shap.csv") %>%
-               mutate(virus = "tafv"),
-             read.csv("restv_mammphylo_22Aug2024_shap.csv") %>%
-               mutate(virus = "restv"),
-             read.csv("marv_mammphylo_08Jan2025_shap.csv") %>%
-               mutate(virus = "marv"),
-             read.csv("llov_mammphylo_20Dec2024_shap.csv") %>%
-               mutate(virus = "llov"),
-             read.csv("sudv_mammphylo_23Aug2024_shap.csv") %>%
-               mutate(virus = "sudv"),
-             read.csv("mlav_mammphylo_9Sep2024_shap.csv") %>%
-               mutate(virus = "mlav"),
-             read.csv("ravn_mammphylo_09Jan2025_shap.csv") %>%
-               mutate(virus = "ravn"),
-             read.csv("dehv_mammphylo_08Jul2025_shap.csv") %>%
-               mutate(virus = "dehv"))
 alt %<>%
   group_by(variable, bat_id, species, family, virus) %>%
   summarise(value = mean(value, na.rm = T),
