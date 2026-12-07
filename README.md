@@ -6,3 +6,5 @@ The files found here relate to a variety of purposes: 1) scripts that allow for 
 Scripts included here are:
 - NPC1DataCollation.Rmd: Shows the process of creating our training and prediction datasets using a variety of publicly available trait databases.
 - NPC1BatModel.Rmd: The pipeline for running our boosted regression tree analysis using our trait variables.
+
+The PlotScripts folder contains scripts that should enable the user to recreate the plots used in the manuscript. Note that several of these plots will require model results from the FigShare collection linked above. Data not included here but also required for various plots are: the [African Bat Database](https://www.nature.com/articles/s41597-024-04170-7), [land cover classifications](https://cds.climate.copernicus.eu/datasets/satellite-land-cover?tab=overview) from the European Space Agency's Climate Change Initiative, [Africapolis urbanization data](https://africapolis.org/), and the [Mammal Diversity Database](https://www.mammaldiversity.org/).
